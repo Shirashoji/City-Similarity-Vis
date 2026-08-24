@@ -1,0 +1,44 @@
+@import 'tailwindcss';
+
+/* この作品は明るい面に committed。夜間反転は用意せず、
+   代わりにインクとハーフトーンの階調を一貫させている。 */
+@theme {
+  --color-surface: #fcfcfb;
+  --color-surface-sunken: #f4f2ed;
+  --color-ink: #0b0b0b;
+  --color-ink-2: #52514e;
+  --color-ink-3: #8a8880;
+  --color-hairline: #e5e3dd;
+  --color-same: #2a78d6;
+  --color-outside: #eb6834;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Hiragino Kaku Gothic ProN',
+    'Noto Sans JP', 'Yu Gothic', Meiryo, sans-serif;
+}
+
+/* 高さは各ページが決める。可視化ページは画面に固定し、
+   解題ページは文書として素直にスクロールさせたいため、
+   ここで html/body の高さを固定しない。 */
+body {
+  min-height: 100%;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 数値は桁が揃わないと比較できない */
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum';
+}
+
+/* ネットワーク図のノード。ホバーの当たり判定はブラウザに任せる */
+.node {
+  cursor: pointer;
+}
+
+/* スライダーの見た目を面に馴染ませる */
+input[type='range'] {
+  accent-color: var(--color-same);
+}
