@@ -1,21 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+/** ネットワーク図。描画は force-graph（d3-force / d3-zoom / d3-drag の上に立つ
+ *  ネットワーク専用ライブラリ）の React ラッパに任せている。
+ *
+ *  自前の SVG + Canvas 二層構成をやめた理由は二つある。
+ *  一つは当たり判定。二層だとズーム変換を二か所で持つことになり、
+ *  ホバー位置と線の位置がずれる余地が残る。force-graph は
+ *  同じ Canvas・同じ変換の上に描き、当たり判定も影 Canvas の
+ *  色ピッキングで取るので、見えている円がそのまま当たり判定になる。
+ *  もう一つは同期。ノードとエッジを同じフレームの同じ座標から描くため、
+ *  配置が動くときに線だけが取り残されることがない。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import ForceGraph2D, { type ForceGraphMethods } from 'react-force-graph-2d'
 import { easeCubicInOut } from 'd3-ease'
-import { select } from 'd3-selection'
-// d3-transition は Selection.prototype.transition を生やすために読む（副作用インポート）
-import 'd3-transition'
-import { zoom, zoomIdentity, type D3ZoomEvent, type ZoomTransform } from 'd3-zoom'
 
 import { INK, SURFACE } from '../theme'
 import type { ColorMode, Nodes, SetData } from '../types'
 import { setHovered, setState, toggleSelected } from '../store/store'
 import { buildColorContext, fillOf } from './colors'
-import { buildEdgePaths, drawEdges, drawFocusEdges } from './edges'
-import { project } from './scales'
+import {
+  buildEdgeLayer, drawEdgeLayer, drawFocusEdges, prefectureCentroids,
+  type EdgeColorMode, type EdgeLayer, type EdgeStyle,
+} from './edgeStyle'
+import {
+  MIN_SCREEN_RADIUS, buildGraph, type Filter, type Graph, type GraphNode,
+} from './graphModel'
+import { applyLayout, cooldownTicksOf, isPinned, type LayoutMode } from './layouts'
 
 const MORPH_MS = 700
-const MIN_SCREEN_RADIUS = 2.2
 /** ラベルを常時出す上位件数。全部に出すと読めなくなる。 */
 const ALWAYS_LABELLED = 14
+const TAU = Math.PI * 2
+const FONT = "ui-sans-serif, system-ui, -apple-system, 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', sans-serif"
 
 type Props = {
   nodes: Nodes
@@ -27,81 +43,59 @@ type Props = {
   selectedId: number | null
   hoveredId: number | null
   showEdges: boolean
+  layoutMode: LayoutMode
+  edgeColorMode: EdgeColorMode
+  bundle: boolean
+  bundleStrength: number
+  filter: Filter
 }
 
 export function NetworkView(props: Props) {
-  const { nodes, data, regions, k, colorMode, focusPref, selectedId, hoveredId, showEdges } = props
+  const {
+    nodes, data, regions, k, colorMode, focusPref, selectedId, hoveredId,
+    showEdges, layoutMode, edgeColorMode, bundle, bundleStrength, filter,
+  } = props
 
   const wrapRef = useRef<HTMLDivElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const svgRef = useRef<SVGSVGElement>(null)
-  const nodeGroupRef = useRef<SVGGElement>(null)
-  const labelGroupRef = useRef<SVGGElement>(null)
+  const fgRef = useRef<ForceGraphMethods<GraphNode, GraphLink> | undefined>(undefined)
+  // 初期値を持たせない。持たせると、その大きさの Canvas が枠を押し広げ、
+  // ResizeObserver がその値を読み返して固定してしまう（測っている箱を
+  // 測られる側が動かす循環）。実測が来るまでは描画しない。
+  const [size, setSize] = useState({ width: 0, height: 0 })
+  const [simulating, setSimulating] = useState(false)
 
-  const sizeRef = useRef({ width: 900, height: 640 })
-  const transformRef = useRef<ZoomTransform>(zoomIdentity)
-  // ラベルはズーム変換をかけた <g> の外に置くため、変換を React 側にも持つ。
-  // 対象は20件程度なので毎フレーム再レンダリングしても問題にならない。
-  const [screenTransform, setScreenTransform] = useState<ZoomTransform>(zoomIdentity)
-  /** 表示中の座標（モーフィング中は補間値が入る） */
-  const positionsRef = useRef<[number, number][]>(data.xy)
-  const previousDataRef = useRef<SetData | null>(null)
-  const morphRef = useRef({ active: false, alpha: 1 })
-  const zoomRef = useRef<ReturnType<typeof zoom<SVGSVGElement, unknown>> | null>(null)
-  const frameRef = useRef(0)
-
-  // 依存を安定させるため、描画に必要なものはすべて ref 経由で読む
-  const stateRef = useRef({ nodes, data, k, colorMode, focusPref, selectedId, hoveredId, showEdges, regions })
-  stateRef.current = { nodes, data, k, colorMode, focusPref, selectedId, hoveredId, showEdges, regions }
-
-  const projection = useMemo(
-    () => project(data.xy, sizeRef.current.width, sizeRef.current.height),
-    // サイズ変更時は下の ResizeObserver 側で作り直す
-    [data],
+  // ノードオブジェクトは使い回す。作り直すと k を動かしただけで配置が飛ぶ。
+  const registryRef = useRef(new Map<string, GraphNode>())
+  const graph = useMemo(
+    () => buildGraph(nodes, data, k, filter, registryRef.current),
+    [nodes, data, k, filter],
   )
-  const projectionRef = useRef(projection)
-  projectionRef.current = projection
-
-  const edgePathsRef = useRef(buildEdgePaths(data, nodes, k, projection, focusPref))
-  useEffect(() => {
-    edgePathsRef.current = buildEdgePaths(data, nodes, k, projectionRef.current, focusPref)
-    redraw()
-  }, [data, nodes, k, focusPref])
+  const byIndex = useMemo(() => {
+    const map = new Map<number, GraphNode>()
+    for (const node of graph.nodes) map.set(node.row, node)
+    return map
+  }, [graph])
 
   const colorContext = useMemo(
     () => buildColorContext(nodes, data, colorMode, focusPref, regions),
     [nodes, data, colorMode, focusPref, regions],
   )
-  const colorContextRef = useRef(colorContext)
-  colorContextRef.current = colorContext
 
-  /** Canvas のエッジを描き直す。ズーム中は毎フレーム呼ばれる。 */
-  function redraw() {
-    const canvas = canvasRef.current
-    const ctx = canvas?.getContext('2d')
-    if (!canvas || !ctx) return
-    const { width, height } = sizeRef.current
-    const dpr = window.devicePixelRatio || 1
-    const t = transformRef.current
-    const s = stateRef.current
+  /** 選択中の市区町村の上位k件。1フレームに1740回引くので集合にしておく。 */
+  const neighbourSet = useMemo(
+    () => (selectedId == null ? null : new Set(data.neighbors[selectedId].slice(0, k))),
+    [selectedId, data, k],
+  )
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, width, height)
-    if (!s.showEdges) return
-
-    ctx.globalAlpha = 1
-    const alpha = morphRef.current.alpha
-    const focus = s.selectedId ?? s.hoveredId
-    if (alpha > 0.01) {
-      ctx.save()
-      ctx.globalAlpha = alpha
-      drawEdges(ctx, edgePathsRef.current, width, height, t, dpr, focus != null)
-      ctx.restore()
-    }
-    if (focus != null && alpha > 0.9) {
-      drawFocusEdges(ctx, s.data, s.nodes, focus, s.k, projectionRef.current, t, dpr)
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  // 描画コールバックは常に同じ関数でいたい（差し替えると影 Canvas が焼き直される）ので、
+  // 変わりうるものはすべて ref 経由で読む。
+  const view = useRef({
+    graph, byIndex, colorContext, neighbourSet, k, focusPref, selectedId, hoveredId,
+    showEdges, edgeColorMode, bundle, bundleStrength, layoutMode, data,
+  })
+  view.current = {
+    graph, byIndex, colorContext, neighbourSet, k, focusPref, selectedId, hoveredId,
+    showEdges, edgeColorMode, bundle, bundleStrength, layoutMode, data,
   }
 
   // --- サイズ追従 ---------------------------------------------------------
@@ -110,221 +104,276 @@ export function NetworkView(props: Props) {
     if (!wrap) return
     const observer = new ResizeObserver((entries) => {
       const box = entries[0].contentRect
-      sizeRef.current = { width: Math.max(box.width, 1), height: Math.max(box.height, 1) }
-      const canvas = canvasRef.current
-      if (canvas) {
-        const dpr = window.devicePixelRatio || 1
-        canvas.width = Math.round(sizeRef.current.width * dpr)
-        canvas.height = Math.round(sizeRef.current.height * dpr)
-        canvas.style.width = `${sizeRef.current.width}px`
-        canvas.style.height = `${sizeRef.current.height}px`
-      }
-      projectionRef.current = project(
-        stateRef.current.data.xy, sizeRef.current.width, sizeRef.current.height)
-      edgePathsRef.current = buildEdgePaths(
-        stateRef.current.data, stateRef.current.nodes, stateRef.current.k,
-        projectionRef.current, stateRef.current.focusPref)
-      applyPositions()
-      redraw()
+      setSize({ width: Math.max(box.width, 1), height: Math.max(box.height, 1) })
     })
     observer.observe(wrap)
     return () => observer.disconnect()
   }, [])
 
-  // --- ズーム -------------------------------------------------------------
+  // --- 指標セット切替のモーフィング ---------------------------------------
+  // ノードは全セット共通なので旧座標から新座標へ補間できる。
+  // 「この街は年齢構成では都市部の近く、産業構成では農村部の近く」という移動が
+  // 目で追えることが、セットを切り替える意味そのものになる。
+  //
+  // 補間はレイアウト適用より先に仕込む（この useEffect が先に宣言されている）。
+  // 逆順だと、配置が新しい座標に飛んでから補間が始まってしまい、何も動かない。
+  // 進めるのは描画フレームの先頭なので、線と点は必ず同じ座標から描かれる。
+  const morphRef = useRef<{ from: Map<string, [number, number]>; start: number } | null>(null)
+  const previousSetRef = useRef<string | null>(null)
   useEffect(() => {
-    const svg = svgRef.current
-    if (!svg) return
-    const behaviour = zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.6, 24])
-      .on('zoom', (event: D3ZoomEvent<SVGSVGElement, unknown>) => {
-        transformRef.current = event.transform
-        const t = event.transform
-        select(nodeGroupRef.current).attr('transform', t.toString())
-        setScreenTransform(t)
-        redraw()
-      })
-    zoomRef.current = behaviour
-    select(svg).call(behaviour).on('dblclick.zoom', null)
+    const previous = previousSetRef.current
+    previousSetRef.current = data.id
+    if (previous == null || previous === data.id || !isPinned(layoutMode)) {
+      morphRef.current = null
+      return
+    }
+    // 絞り込みが同時に変わっても取り違えないよう、位置はコードで引く。
+    const from = new Map<string, [number, number]>()
+    for (const node of graph.nodes) from.set(node.id, [node.x, node.y])
+    morphRef.current = { from, start: performance.now() }
+  }, [data, graph, layoutMode])
+
+  // --- レイアウト ---------------------------------------------------------
+  const fitRef = useRef(true)
+  useEffect(() => {
+    const fg = fgRef.current
+    if (!fg) return
+    applyLayout(
+      (name, force) => { fg.d3Force(name, force as never) },
+      layoutMode, graph, morphRef.current != null,
+    )
+    if (isPinned(layoutMode)) {
+      setSimulating(false)
+    } else {
+      setSimulating(true)
+      fg.d3ReheatSimulation()
+    }
+  }, [layoutMode, graph])
+
+  // 表示範囲やレイアウトが変わったら、次に落ち着いた時点で全体を映す。
+  useEffect(() => { fitRef.current = true }, [layoutMode, filter])
+  // 読み手が一度でも図を動かしたら、以後は勝手に画角を変えない。
+  const userMovedRef = useRef(false)
+  useEffect(() => {
+    const wrap = wrapRef.current
+    if (!wrap) return
+    const mark = () => { userMovedRef.current = true }
+    wrap.addEventListener('wheel', mark, { passive: true })
+    wrap.addEventListener('pointerdown', mark, { passive: true })
     return () => {
-      select(svg).on('.zoom', null)
+      wrap.removeEventListener('wheel', mark)
+      wrap.removeEventListener('pointerdown', mark)
     }
   }, [])
 
-  // --- ノード層は D3 に所有させる -----------------------------------------
-  // React が同じ DOM を触ると所有権が衝突するので、この <g> の中身だけは
-  // .join() で D3 に任せる。データを差し替えれば enter/update/exit が走る。
   useEffect(() => {
-    const group = nodeGroupRef.current
-    if (!group) return
-    const indices = data.xy.map((_, i) => i)
-    const projection = projectionRef.current
+    if (size.width < 2 || !isPinned(layoutMode)) return
+    // 起動直後は枠の実測が何度か更新される（パネルが順に出そろうため）ので、
+    // 読み手が触るまでは実測が来るたびに合わせ直す。一度きりにすると
+    // 途中の小さい実測で画角が決まってしまう。
+    if (!fitRef.current && userMovedRef.current) return
+    // 自動の初期化はアニメーションさせない。実測が続けて来ると
+    // 途中の値を目標にした補間が後から効いて、最後の呼び出しを上書きしてしまう。
+    const id = window.setTimeout(() => {
+      fitRef.current = false
+      fgRef.current?.zoomToFit(0, 48)
+    }, 120)
+    return () => window.clearTimeout(id)
+  }, [layoutMode, filter, size])
 
-    select(group)
-      .selectAll<SVGCircleElement, number>('circle.node')
-      .data(indices, (i) => nodes.code[i as number])
-      .join(
-        (enter) => enter.append('circle').attr('class', 'node'),
-        (update) => update,
-        (exit) => exit.remove(),
-      )
-      .attr('cx', (i) => projection.x(positionsRef.current[i][0]))
-      .attr('cy', (i) => projection.y(positionsRef.current[i][1]))
-      .attr('r', (i) => Math.max(data.radius[i] * projection.unit, MIN_SCREEN_RADIUS))
-      .on('pointerenter', (_event, i) => setHovered(i))
-      .on('pointerleave', () => setHovered(null))
-      .on('click', (event, i) => {
-        event.stopPropagation()
-        toggleSelected(i)
-      })
-
-    applyStyles()
-  }, [data, nodes])
-
-  /** 位置だけを書き直す。モーフィング中は毎フレーム呼ばれる。 */
-  function applyPositions() {
-    const projection = projectionRef.current
-    select(nodeGroupRef.current)
-      .selectAll<SVGCircleElement, number>('circle.node')
-      .attr('cx', (i) => projection.x(positionsRef.current[i][0]))
-      .attr('cy', (i) => projection.y(positionsRef.current[i][1]))
-      .attr('r', (i) => Math.max(
-        stateRef.current.data.radius[i] * projection.unit, MIN_SCREEN_RADIUS))
+  function stepMorph(): boolean {
+    const morph = morphRef.current
+    if (!morph) return false
+    const raw = Math.min((performance.now() - morph.start) / MORPH_MS, 1)
+    const e = easeCubicInOut(raw)
+    for (const node of view.current.graph.nodes) {
+      const from = morph.from.get(node.id)
+      if (!from) continue
+      node.x = from[0] + (node.hx - from[0]) * e
+      node.y = from[1] + (node.hy - from[1]) * e
+      node.fx = node.x
+      node.fy = node.y
+    }
+    if (raw >= 1) morphRef.current = null
+    return true
   }
 
-  /** 色と強調だけを書き直す。位置には触らない。 */
-  function applyStyles() {
-    const s = stateRef.current
-    const c = colorContextRef.current
-    const focus = s.selectedId
-    const hover = s.hoveredId
-    const neighbourSet = focus == null ? null
-      : new Set(s.data.neighbors[focus].slice(0, s.k))
+  // --- エッジ -------------------------------------------------------------
+  // 色ごとに Path2D へまとめて数回の stroke で出す。位置が動いていない間は
+  // 組み直さずに使い回すので、ズームやホバーでは再構築が走らない。
+  const edgeCache = useRef<{ key: string; graph: Graph | null; layer: EdgeLayer | null }>(
+    { key: '', graph: null, layer: null })
+  const movingRef = useRef(false)
 
-    select(nodeGroupRef.current)
-      .selectAll<SVGCircleElement, number>('circle.node')
-      .attr('fill', (i) => {
-        if (focus == null) return fillOf(i, c)
-        if (i === focus || neighbourSet?.has(i)) return fillOf(i, c)
-        return INK.dimmed
-      })
-      .attr('fill-opacity', (i) => {
-        if (focus == null) return 0.85
-        return i === focus || neighbourSet?.has(i) ? 1 : 0.35
-      })
-      .attr('stroke', (i) =>
-        i === focus ? INK.primary : i === hover ? INK.primary : SURFACE)
-      .attr('stroke-opacity', (i) => (i === focus || i === hover ? 1 : 0.7))
-      .attr('vector-effect', 'non-scaling-stroke')
+  const edgeStyle = (): EdgeStyle => {
+    const v = view.current
+    return {
+      colorMode: v.edgeColorMode,
+      bundle: v.bundle,
+      bundleStrength: v.bundleStrength,
+      focusPref: v.focusPref,
+      recede: v.selectedId != null,
+    }
   }
 
-  useEffect(() => {
-    applyStyles()
-    redraw()
-  }, [colorMode, focusPref, selectedId, hoveredId, k, showEdges, colorContext])
+  const drawFrame = useCallback((ctx: CanvasRenderingContext2D, globalScale: number) => {
+    const moved = stepMorph()
+    const v = view.current
+    if (!v.showEdges) return
 
-  // --- 指標セット切替のモーフィング ---------------------------------------
-  // ノードIDは全セットで共通なので、旧座標から新座標へ補間できる。
-  // 「この街は年齢構成では都市部の近く、産業構成では農村部の近く」という
-  // 移動が目で追えることが、セットを切り替える意味そのものになる。
-  useEffect(() => {
-    const previous = previousDataRef.current
-    previousDataRef.current = data
-    if (!previous || previous.id === data.id || previous.xy.length !== data.xy.length) {
-      positionsRef.current = data.xy
-      morphRef.current = { active: false, alpha: 1 }
-      applyPositions()
-      redraw()
-      return
+    const style = edgeStyle()
+    const key = `${style.colorMode}|${style.bundle}|${style.bundleStrength}|${style.focusPref}|${style.recede}`
+    const cache = edgeCache.current
+    if (moved || movingRef.current || !cache.layer || cache.graph !== v.graph || cache.key !== key) {
+      cache.layer = buildEdgeLayer(v.graph, style)
+      cache.graph = v.graph
+      cache.key = key
     }
+    drawEdgeLayer(ctx, cache.layer, globalScale)
 
-    const from = previous.xy
-    const to = data.xy
-    const started = performance.now()
-    positionsRef.current = from.map((p) => [p[0], p[1]])
-    morphRef.current.active = true
-
-    const step = () => {
-      const raw = Math.min((performance.now() - started) / MORPH_MS, 1)
-      const e = easeCubicInOut(raw)
-      const current = positionsRef.current
-      for (let i = 0; i < to.length; i += 1) {
-        current[i][0] = from[i][0] + (to[i][0] - from[i][0]) * e
-        current[i][1] = from[i][1] + (to[i][1] - from[i][1]) * e
-      }
-      // 動いている間はエッジを引いて、着地してから戻す。
-      // 移動中の35,000本は形を読み取る妨げにしかならない。
-      morphRef.current.alpha = raw < 1 ? Math.abs(raw - 0.5) * 2 * 0.6 : 1
-      applyPositions()
-      redraw()
-      if (raw < 1) {
-        frameRef.current = requestAnimationFrame(step)
-      } else {
-        positionsRef.current = to
-        morphRef.current = { active: false, alpha: 1 }
-        applyPositions()
-        redraw()
-      }
+    // 選択中の街から伸びる線だけは、バルクの上に濃く重ねる。
+    const focus = v.selectedId ?? v.hoveredId
+    const origin = focus == null ? null : v.byIndex.get(focus)
+    if (origin) {
+      const targets = v.data.neighbors[origin.row].slice(0, v.k)
+        .map((j) => v.byIndex.get(j))
+        .filter((n): n is GraphNode => n != null)
+      const centroids = style.bundle ? prefectureCentroids(v.graph.nodes) : null
+      drawFocusEdges(ctx, origin, targets, centroids, style.bundleStrength, globalScale)
     }
-    frameRef.current = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(frameRef.current)
-  }, [data])
+  }, [])
+
+  // --- ノード -------------------------------------------------------------
+  const paintNode = useCallback((
+    node: GraphNode, ctx: CanvasRenderingContext2D, globalScale: number,
+  ) => {
+    const v = view.current
+    const r = Math.max(node.r, MIN_SCREEN_RADIUS / globalScale)
+    const focus = v.selectedId
+    const related = focus == null || node.row === focus
+      || v.neighbourSet?.has(node.row) === true
+    const emphasised = node.row === focus || node.row === v.hoveredId
+
+    ctx.beginPath()
+    ctx.arc(node.x, node.y, r, 0, TAU, false)
+    ctx.globalAlpha = focus == null ? 0.85 : related ? 1 : 0.3
+    ctx.fillStyle = related ? fillOf(node.row, v.colorContext) : INK.dimmed
+    ctx.fill()
+    ctx.globalAlpha = 1
+    // 小さすぎる点に縁を描いても潰れるだけなので、読める大きさのときだけ描く。
+    if (emphasised || r * globalScale > 3) {
+      ctx.lineWidth = (emphasised ? 1.8 : 0.7) / globalScale
+      ctx.strokeStyle = emphasised ? INK.primary : SURFACE
+      ctx.stroke()
+    }
+  }, [])
+
+  // 影 Canvas に描く当たり判定。見えている円と同じ式で描くので位置がずれない。
+  // 小さい点は掴みにくいので画面上で2pxだけ広げる。
+  const paintPointerArea = useCallback((
+    node: GraphNode, color: string, ctx: CanvasRenderingContext2D, globalScale: number,
+  ) => {
+    const r = Math.max(node.r, MIN_SCREEN_RADIUS / globalScale) + 2 / globalScale
+    ctx.beginPath()
+    ctx.arc(node.x, node.y, r, 0, TAU, false)
+    ctx.fillStyle = color
+    ctx.fill()
+  }, [])
 
   // --- ラベル -------------------------------------------------------------
-  // 数が少ないのでこちらは React が描く。人口上位と、いま注目している自治体。
-  const labelled = useMemo(() => {
-    const top = nodes.population
-      .map((p, i) => ({ i, p }))
-      .sort((a, b) => b.p - a.p)
-      .slice(0, ALWAYS_LABELLED)
-      .map((d) => d.i)
-    return Array.from(new Set(top))
-  }, [nodes])
-
   // 注目しているものを先に置き、残りは人口順。すでに置いた箱と重なるものは捨てる。
   // 全件に出すと文字同士が潰し合って、かえって一つも読めなくなる。
-  const activeLabels = useMemo(() => {
-    const priority: number[] = []
-    const push = (i: number) => { if (!priority.includes(i)) priority.push(i) }
-    if (selectedId != null) {
-      push(selectedId)
-      for (const j of data.neighbors[selectedId].slice(0, k)) push(j)
-    }
-    if (hoveredId != null) push(hoveredId)
-    for (const i of labelled) push(i)
+  const rankedRef = useRef<GraphNode[]>([])
+  rankedRef.current = useMemo(
+    () => [...graph.nodes].sort((a, b) => b.population - a.population).slice(0, ALWAYS_LABELLED),
+    [graph],
+  )
 
+  const drawLabels = useCallback((
+    ctx: CanvasRenderingContext2D, globalScale: number,
+  ) => {
+    const v = view.current
+    const priority: GraphNode[] = []
+    const push = (node?: GraphNode) => {
+      if (node && !priority.includes(node)) priority.push(node)
+    }
+    if (v.selectedId != null) {
+      push(v.byIndex.get(v.selectedId))
+      for (const j of v.data.neighbors[v.selectedId].slice(0, v.k)) push(v.byIndex.get(j))
+    }
+    if (v.hoveredId != null) push(v.byIndex.get(v.hoveredId))
+    for (const node of rankedRef.current) push(node)
+
+    ctx.save()
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'alphabetic'
+    ctx.lineJoin = 'round'
     const placed: { x0: number; x1: number; y0: number; y1: number }[] = []
-    const keep: number[] = []
-    for (const i of priority) {
-      const emphasised = i === selectedId || i === hoveredId
-      const size = emphasised ? 12 : 10
-      const [sx, sy] = screenTransform.apply([
-        projection.x(data.xy[i][0]),
-        projection.y(data.xy[i][1]),
-      ])
-      const halfWidth = (nodes.name[i].length * size) / 2 + 2
-      const top = sy - Math.max(data.radius[i] * projection.unit, MIN_SCREEN_RADIUS)
-        * screenTransform.k - 5 - size
-      const box = { x0: sx - halfWidth, x1: sx + halfWidth, y0: top, y1: top + size + 2 }
+    for (const node of priority) {
+      const emphasised = node.row === v.selectedId || node.row === v.hoveredId
+      const size = (emphasised ? 12 : 10) / globalScale
+      ctx.font = `${emphasised ? 700 : 500} ${size}px ${FONT}`
+      const half = ctx.measureText(node.name).width / 2 + 2 / globalScale
+      const r = Math.max(node.r, MIN_SCREEN_RADIUS / globalScale)
+      const y = node.y - r - 5 / globalScale
+      const box = { x0: node.x - half, x1: node.x + half, y0: y - size, y1: y + 2 / globalScale }
       const clash = placed.some(
         (b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)
       // 注目中のものは重なっても必ず出す。読み手が今見ている対象だから。
-      if (clash && !emphasised && selectedId !== i) continue
+      if (clash && !emphasised) continue
       placed.push(box)
-      keep.push(i)
+      ctx.lineWidth = 3 / globalScale
+      ctx.strokeStyle = SURFACE
+      ctx.strokeText(node.name, node.x, y)
+      ctx.fillStyle = emphasised ? INK.primary : INK.secondary
+      ctx.fillText(node.name, node.x, y)
     }
-    return keep
-  }, [labelled, selectedId, hoveredId, data, k, nodes, projection, screenTransform])
+    ctx.restore()
+  }, [])
 
-  const resetView = () => {
-    const svg = svgRef.current
-    if (!svg || !zoomRef.current) return
-    select(svg).transition().duration(400).call(zoomRef.current.transform, zoomIdentity)
-  }
+  const resetView = () => fgRef.current?.zoomToFit(400, 48)
 
   return (
     <div ref={wrapRef} className="relative h-full w-full overflow-hidden bg-surface">
-      <canvas ref={canvasRef} className="absolute inset-0" />
+      {/* 絶対配置。通常フローに置くと Canvas の大きさが枠の大きさを決めてしまう。 */}
+      <div className="absolute inset-0 overflow-hidden">
+      <ForceGraph2D<GraphNode, GraphLink>
+        ref={fgRef}
+        graphData={graph}
+        width={size.width}
+        height={size.height}
+        backgroundColor={SURFACE}
+        nodeId="id"
+        nodeLabel={(node) => `${node.pref} ${node.name}`}
+        nodeCanvasObject={paintNode}
+        nodePointerAreaPaint={paintPointerArea}
+        // 線は自前で色ごとにまとめて描くので、1本ずつの描画は止める。
+        linkVisibility={false}
+        onRenderFramePre={drawFrame}
+        onRenderFramePost={drawLabels}
+        autoPauseRedraw={false}
+        minZoom={0.1}
+        maxZoom={40}
+        enableNodeDrag={!isPinned(layoutMode)}
+        cooldownTicks={cooldownTicksOf(layoutMode)}
+        warmupTicks={0}
+        d3AlphaDecay={0.022}
+        d3VelocityDecay={0.35}
+        onEngineTick={() => { movingRef.current = true }}
+        onEngineStop={() => {
+          movingRef.current = false
+          setSimulating(false)
+          if (fitRef.current) {
+            fitRef.current = false
+            fgRef.current?.zoomToFit(500, 48)
+          }
+        }}
+        onNodeHover={(node) => setHovered(node ? node.row : null)}
+        onNodeClick={(node) => toggleSelected(node.row)}
+        onBackgroundClick={() => setState({ selectedId: null })}
+      />
+      </div>
+
       <div className="pointer-events-none absolute right-3 top-3 z-10 flex flex-col items-end gap-1.5">
         <button
           type="button"
@@ -334,44 +383,18 @@ export function NetworkView(props: Props) {
           全体を表示
         </button>
         <p className="text-[10px] text-ink-3">スクロールで拡大・ドラッグで移動</p>
+        {simulating && (
+          <p className="rounded bg-surface/90 px-1.5 py-0.5 text-[10px] text-ink-2">
+            配置を計算中…
+          </p>
+        )}
       </div>
-      <svg
-        ref={svgRef}
-        className="absolute inset-0 h-full w-full touch-none"
-        onClick={() => setState({ selectedId: null })}
-      >
-        <g ref={nodeGroupRef} />
-        <g ref={labelGroupRef} className="pointer-events-none">
-          {activeLabels.map((i) => {
-            const emphasised = i === selectedId || i === hoveredId
-            const [sx, sy] = screenTransform.apply([
-              projection.x(data.xy[i][0]),
-              projection.y(data.xy[i][1]),
-            ])
-            const radius = Math.max(data.radius[i] * projection.unit, MIN_SCREEN_RADIUS)
-            return (
-              <text
-                key={nodes.code[i]}
-                x={sx}
-                y={sy - radius * screenTransform.k - 5}
-                textAnchor="middle"
-                className="select-none"
-                style={{
-                  fontSize: emphasised ? 12 : 10,
-                  fontWeight: emphasised ? 700 : 500,
-                  fill: emphasised ? INK.primary : INK.secondary,
-                  paintOrder: 'stroke',
-                  stroke: SURFACE,
-                  strokeWidth: 3,
-                  strokeLinejoin: 'round',
-                }}
-              >
-                {nodes.name[i]}
-              </text>
-            )
-          })}
-        </g>
-      </svg>
+
+      <p className="pointer-events-none absolute bottom-2 left-3 z-10 tnum text-[10px] text-ink-3">
+        {graph.nodes.length}市区町村・{graph.links.length.toLocaleString()}本
+      </p>
     </div>
   )
 }
+
+type GraphLink = Graph['links'][number]

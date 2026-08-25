@@ -6,6 +6,8 @@
  * ホバーで再描画されるのは詳細パネルだけになる。
  */
 
+import type { EdgeColorMode } from '../graph/edgeStyle'
+import type { LayoutMode } from '../graph/layouts'
 import type { ColorMode } from '../types'
 
 export type State = {
@@ -21,6 +23,17 @@ export type State = {
   focusPref: string | null
   query: string
   showEdges: boolean
+  /** 配置の決め方。事前計算 / 実時間の力学 / 県ごとの塊 */
+  layoutMode: LayoutMode
+  edgeColorMode: EdgeColorMode
+  /** 線を県の重心へ束ねるか */
+  bundleEdges: boolean
+  /** 束ねる強さ。0 で直線、1 で完全に重心を経由する */
+  bundleStrength: number
+  /** 表示する地方。空なら絞り込まない */
+  filterRegions: string[]
+  /** 表示する都道府県。空なら絞り込まない */
+  filterPrefs: string[]
 }
 
 const initial: State = {
@@ -32,6 +45,13 @@ const initial: State = {
   focusPref: null,
   query: '',
   showEdges: true,
+  layoutMode: 'similarity',
+  // 既定はグレー。線の色に意味を持たせるかどうかは読み手に選ばせる。
+  edgeColorMode: 'neutral',
+  bundleEdges: false,
+  bundleStrength: 0.7,
+  filterRegions: [],
+  filterPrefs: [],
 }
 
 let state: State = initial

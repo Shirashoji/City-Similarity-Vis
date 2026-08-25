@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import { loadCore, loadSet, peekSet, rememberSet } from '../data/loader'
@@ -20,6 +20,18 @@ export function ExplorerPage() {
   const focusPref = useStore((s) => s.focusPref)
   const query = useStore((s) => s.query)
   const showEdges = useStore((s) => s.showEdges)
+  const layoutMode = useStore((s) => s.layoutMode)
+  const edgeColorMode = useStore((s) => s.edgeColorMode)
+  const bundleEdges = useStore((s) => s.bundleEdges)
+  const bundleStrength = useStore((s) => s.bundleStrength)
+  const filterRegions = useStore((s) => s.filterRegions)
+  const filterPrefs = useStore((s) => s.filterPrefs)
+
+  // NetworkView は filter の参照が変わったときだけ配置を組み直す。
+  const filter = useMemo(
+    () => ({ regions: filterRegions, prefs: filterPrefs }),
+    [filterRegions, filterPrefs],
+  )
 
   const [core, setCore] = useState<{ meta: Meta; nodes: Nodes } | null>(null)
   const [data, setData] = useState<SetData | null>(() => peekSet('overall') ?? null)
@@ -106,6 +118,12 @@ export function ExplorerPage() {
           k={k}
           query={query}
           showEdges={showEdges}
+          layoutMode={layoutMode}
+          edgeColorMode={edgeColorMode}
+          bundleEdges={bundleEdges}
+          bundleStrength={bundleStrength}
+          filterRegions={filterRegions}
+          filterPrefs={filterPrefs}
           onSelect={select}
         />
         <main className="min-w-0 flex-1">
@@ -119,6 +137,11 @@ export function ExplorerPage() {
             selectedId={selectedId}
             hoveredId={hoveredId}
             showEdges={showEdges}
+            layoutMode={layoutMode}
+            edgeColorMode={edgeColorMode}
+            bundle={bundleEdges}
+            bundleStrength={bundleStrength}
+            filter={filter}
           />
         </main>
         <DetailPanel

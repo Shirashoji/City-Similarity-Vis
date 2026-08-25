@@ -1,8 +1,9 @@
 import { useMemo } from 'react'
 
 import { buildColorContext, legendOf } from '../graph/colors'
+import { EDGE_COLOR_MODES, edgeLegend, type EdgeColorMode } from '../graph/edgeStyle'
+import { LAYOUTS, type LayoutMode } from '../graph/layouts'
 import { setState } from '../store/store'
-import { EDGE } from '../theme'
 import type { ColorMode, Meta, Nodes, SetData } from '../types'
 
 const COLOR_MODES: { id: ColorMode; label: string; hint: string }[] = [
@@ -31,11 +32,21 @@ type Props = {
   k: number
   query: string
   showEdges: boolean
+  layoutMode: LayoutMode
+  edgeColorMode: EdgeColorMode
+  bundleEdges: boolean
+  bundleStrength: number
+  filterRegions: string[]
+  filterPrefs: string[]
   onSelect: (i: number) => void
 }
 
 export function Sidebar(props: Props) {
-  const { meta, nodes, data, colorMode, focusPref, k, query, showEdges, onSelect } = props
+  const {
+    meta, nodes, data, colorMode, focusPref, k, query, showEdges,
+    layoutMode, edgeColorMode, bundleEdges, bundleStrength,
+    filterRegions, filterPrefs, onSelect,
+  } = props
 
   const legend = useMemo(
     () => legendOf(buildColorContext(nodes, data, colorMode, focusPref, meta.regions)),
@@ -52,12 +63,67 @@ export function Sidebar(props: Props) {
     return hits
   }, [query, nodes])
 
+  const prefsByRegion = useMemo(() => {
+    const map = new Map<string, string[]>()
+    nodes.pref.forEach((pref, i) => {
+      const list = map.get(nodes.region[i])
+      if (!list) map.set(nodes.region[i], [pref])
+      else if (!list.includes(pref)) list.push(pref)
+    })
+    for (const list of map.values()) list.sort((a, b) => a.localeCompare(b, 'ja'))
+    return map
+  }, [nodes])
+
+  // 地方を選んでいるときは、その地方の県だけを候補にする。
+  // 47件を常に並べると、絞り込んだ意味が画面から消える。
+  const prefOptions = useMemo(() => {
+    const regions = filterRegions.length ? filterRegions : meta.regions
+    return regions.flatMap((r) => prefsByRegion.get(r) ?? [])
+  }, [filterRegions, meta.regions, prefsByRegion])
+
+  const visibleCount = useMemo(() => {
+    if (!filterRegions.length && !filterPrefs.length) return nodes.count
+    const regionSet = filterRegions.length ? new Set(filterRegions) : null
+    const prefSet = filterPrefs.length ? new Set(filterPrefs) : null
+    let n = 0
+    for (let i = 0; i < nodes.count; i += 1) {
+      if (regionSet && !regionSet.has(nodes.region[i])) continue
+      if (prefSet && !prefSet.has(nodes.pref[i])) continue
+      n += 1
+    }
+    return n
+  }, [filterRegions, filterPrefs, nodes])
+
+  const toggleRegion = (region: string) => {
+    const next = filterRegions.includes(region)
+      ? filterRegions.filter((r) => r !== region)
+      : [...filterRegions, region]
+    // 地方から外れた県が選ばれたまま残ると、何も表示されない状態になる。
+    const allowed = next.length
+      ? new Set(next.flatMap((r) => prefsByRegion.get(r) ?? []))
+      : null
+    setState({
+      filterRegions: next,
+      filterPrefs: allowed ? filterPrefs.filter((p) => allowed.has(p)) : filterPrefs,
+    })
+  }
+
+  const togglePref = (pref: string) => {
+    setState({
+      filterPrefs: filterPrefs.includes(pref)
+        ? filterPrefs.filter((p) => p !== pref)
+        : [...filterPrefs, pref],
+    })
+  }
+
   const focusStat = focusPref
     ? data.stats.byPrefecture.find((r) => r.pref === focusPref)
     : null
 
+  const filtering = filterRegions.length > 0 || filterPrefs.length > 0
+
   return (
-    <aside className="flex h-full w-[232px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-hairline px-4 py-4">
+    <aside className="flex h-full w-[250px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-hairline px-4 py-4">
       <Field label="市区町村を探す">
         <input
           type="search"
@@ -107,6 +173,84 @@ export function Sidebar(props: Props) {
         <p className="mt-1 text-[10px] leading-relaxed text-ink-3">
           全体統合セットで、最も似た相手が県外にある例。
         </p>
+      </Field>
+
+      <Field label="配置">
+        <div className="space-y-0.5">
+          {LAYOUTS.map((layout) => (
+            <label
+              key={layout.id}
+              title={layout.hint}
+              className="flex cursor-pointer items-start gap-2 rounded px-1 py-0.5 text-xs hover:bg-surface-sunken"
+            >
+              <input
+                type="radio"
+                name="layoutMode"
+                checked={layoutMode === layout.id}
+                onChange={() => setState({ layoutMode: layout.id })}
+                className="mt-0.5 accent-same"
+              />
+              {layout.label}
+            </label>
+          ))}
+        </div>
+        <p className="mt-1 text-[10px] leading-relaxed text-ink-3">
+          {LAYOUTS.find((l) => l.id === layoutMode)?.hint}
+        </p>
+      </Field>
+
+      <Field label={`表示範囲（${visibleCount.toLocaleString()}市区町村）`}>
+        <ul className="flex flex-wrap gap-1">
+          {meta.regions.map((region) => {
+            const on = filterRegions.includes(region)
+            return (
+              <li key={region}>
+                <button
+                  type="button"
+                  onClick={() => toggleRegion(region)}
+                  aria-pressed={on}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] ${
+                    on
+                      ? 'border-same bg-same text-white'
+                      : 'border-hairline hover:bg-surface-sunken'
+                  }`}
+                >
+                  {region}
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+        <div className="mt-1.5 max-h-36 overflow-y-auto rounded border border-hairline px-1.5 py-1">
+          {prefOptions.map((pref) => (
+            <label
+              key={pref}
+              className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] hover:bg-surface-sunken"
+            >
+              <input
+                type="checkbox"
+                checked={filterPrefs.includes(pref)}
+                onChange={() => togglePref(pref)}
+                className="accent-same"
+              />
+              {pref}
+            </label>
+          ))}
+        </div>
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <p className="text-[10px] leading-relaxed text-ink-3">
+            絞り込むと、その範囲だけでレイアウトを計算し直す。
+          </p>
+          {filtering && (
+            <button
+              type="button"
+              onClick={() => setState({ filterRegions: [], filterPrefs: [] })}
+              className="shrink-0 rounded border border-hairline px-1.5 py-0.5 text-[10px] text-ink-2 hover:bg-surface-sunken"
+            >
+              解除
+            </button>
+          )}
+        </div>
       </Field>
 
       <Field label="1県だけを見る（フォーカス）">
@@ -171,10 +315,6 @@ export function Sidebar(props: Props) {
         <p className="text-[10px] leading-relaxed text-ink-3">
           各市区町村から「似ている順に上位k件」へ線を引く。
         </p>
-        <div className="mt-1.5 space-y-1">
-          <LegendLine color={EDGE.same} label="同じ都道府県どうし" />
-          <LegendLine color={EDGE.outside} label="県境を越えた組み合わせ" />
-        </div>
         <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs">
           <input
             type="checkbox"
@@ -186,6 +326,54 @@ export function Sidebar(props: Props) {
         </label>
       </Field>
 
+      <Field label="線の色">
+        <select
+          value={edgeColorMode}
+          onChange={(e) => setState({ edgeColorMode: e.target.value as EdgeColorMode })}
+          className="w-full rounded border border-hairline bg-surface px-2 py-1.5 text-xs outline-none focus:border-same"
+        >
+          {EDGE_COLOR_MODES.map((mode) => (
+            <option key={mode.id} value={mode.id}>{mode.label}</option>
+          ))}
+        </select>
+        <p className="mt-1 text-[10px] leading-relaxed text-ink-3">
+          {EDGE_COLOR_MODES.find((m) => m.id === edgeColorMode)?.hint}
+        </p>
+        <div className="mt-1.5 space-y-1">
+          {edgeLegend(edgeColorMode).map((item, i) => (
+            <LegendLine key={`${item.label}-${i}`} color={item.color} label={item.label} />
+          ))}
+        </div>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-ink-3">
+          1件を選んだときのその街の線だけは、色の設定によらず
+          「同県＝青／県外＝橙」で描く。
+        </p>
+      </Field>
+
+      <Field label="線を束ねる（バンドリング）">
+        <label className="flex cursor-pointer items-center gap-2 text-xs">
+          <input
+            type="checkbox"
+            checked={bundleEdges}
+            onChange={(e) => setState({ bundleEdges: e.target.checked })}
+            className="accent-same"
+          />
+          県の重心を経由させる
+        </label>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={Math.round(bundleStrength * 100)}
+          disabled={!bundleEdges}
+          onChange={(e) => setState({ bundleStrength: Number(e.target.value) / 100 })}
+          className="mt-1.5 w-full disabled:opacity-40"
+        />
+        <p className="text-[10px] leading-relaxed text-ink-3">
+          束ねると1本ずつは追えなくなるが、どの県からどの県へ関係が集中しているかが読める。
+          強さ0で直線、100で完全に重心を経由する。
+        </p>
+      </Field>
     </aside>
   )
 }
@@ -202,7 +390,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 function LegendLine({ color, label }: { color: string; label: string }) {
   return (
     <p className="flex items-center gap-1.5 text-[10px] text-ink-2">
-      <span className="h-0.5 w-5 rounded-full" style={{ background: color }} aria-hidden />
+      <span className="h-0.5 w-5 shrink-0 rounded-full" style={{ background: color }} aria-hidden />
       {label}
     </p>
   )
